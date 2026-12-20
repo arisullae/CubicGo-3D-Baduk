@@ -1,0 +1,6 @@
+{
+  "name": "CubicGo 3D",
+  "description": "입방 격자(Cubic Lattice)와 Z축 슬라이싱, 중력 바둑 모드를 지원하는 오픈소스 확장형 3차원 바둑 웹 애플리케이션",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

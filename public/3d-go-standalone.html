@@ -1,0 +1,1365 @@
+<!doctype html>
+<!--
+================================================================================
+ CubicGo 3D — 단일 HTML 오픈소스 3차원 바둑 (최대 19×19×19 지원)
+================================================================================
+ [오픈소스 기여자 확장 가이드]
+ 1. 격자 위상(Lattice Topology) 추가:
+    - BoardState.buildNeighborCache()의 6방향 오프셋(±x, ±y, ±z) 배열을 교체하면
+      다이아몬드 격자(4-이웃)나 체심입방(BCC, 14-이웃) 격자를 즉시 확장할 수 있습니다.
+ 2. 규칙(Ruleset) 확장:
+    - RuleEngine 클래스의 inspectMove / applyMove / computeScore를 상속하거나
+      옵션으로 주입하여 아타리 고, 테리토리 점수, 덤(Komi) 규칙을 커스터마이징하세요.
+ 3. AI 에이전트(MCTS / GNN / AlphaZero) 연동:
+    - controller.registerAI({ name, chooseMove(board, ruleEngine, player, difficulty) })
+      인터페이스로 커스텀 AI 플러그인을 교체할 수 있습니다.
+ 4. 멀티플레이어 / 백엔드 연동:
+    - 기본 RoomSync는 동일 브라우저 멀티탭 동기화(BroadcastChannel + localStorage)를
+      사용합니다. send() / onMessage() 계약만 WebSocket 서버로 교체하면 원격 대국으로
+      바로 확장할 수 있습니다.
+ 5. 영상 촬영 / 리플레이:
+    - MatchRecorder는 WebGL 캔버스와 HUD 오버레이를 오프스크린 캔버스에 합성해
+      MediaRecorder(WebM/MP4)로 녹화하며, PNG 스크린샷 캡처도 지원합니다.
+================================================================================
+-->
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CubicGo 3D — 3차원 바둑 (3~19 확장 · 대국 참여 · 영상 촬영)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Sans+KR:wght@400;500;700&family=Outfit:wght@500;700&display=swap" rel="stylesheet" />
+  <style>
+    :root { --bg: #0f172a; --p1: #38bdf8; --p2: #a78bfa; }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      overflow: hidden; background: var(--bg); color: #e2e8f0;
+      font-family: 'Noto Sans KR', system-ui, sans-serif;
+    }
+    .font-display { font-family: 'Outfit', 'Noto Sans KR', sans-serif; }
+    .font-mono-num { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+    #stage canvas { display: block; width: 100% !important; height: 100% !important; outline: none; }
+    input[type="range"].z-slicer {
+      -webkit-appearance: none; appearance: none; height: 6px;
+      border-radius: 999px; background: #1e293b; outline: none;
+    }
+    input[type="range"].z-slicer::-webkit-slider-thumb {
+      -webkit-appearance: none; width: 16px; height: 16px; border-radius: 999px;
+      background: #38bdf8; border: 2px solid #0f172a; cursor: pointer;
+    }
+    .hud-panel {
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid rgba(71, 85, 105, 0.65);
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.174.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.174.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="stage" class="fixed inset-0 z-0"></div>
+
+  <!-- 상단 HUD -->
+  <header class="fixed top-3 left-3 right-3 z-20 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
+    <div class="hud-panel rounded-xl px-3.5 py-2 flex items-center gap-3 pointer-events-auto">
+      <div>
+        <div class="font-display text-sm font-bold tracking-tight text-slate-100 leading-none">
+          CubicGo <span class="text-sky-400">3D</span>
+        </div>
+        <div id="meta-badge" class="text-[11px] text-slate-400 font-mono-num mt-0.5">5×5×5 · 자유 착수 · 로컬 2인</div>
+      </div>
+      <div class="h-6 w-px bg-slate-700/80"></div>
+      <div class="flex items-center gap-2 text-xs">
+        <span id="p1-card" class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-400/70 bg-sky-500/15">
+          <span class="w-2.5 h-2.5 rounded-full bg-sky-400 inline-block"></span>
+          <span id="p1-name" class="font-medium text-sky-200 max-w-[80px] truncate">청돌</span>
+          <span id="p1-cap" class="font-mono-num text-sky-300 font-semibold">0</span>
+          <span id="p1-clock" class="font-mono-num text-[11px] text-slate-300 hidden"></span>
+        </span>
+        <span id="p2-card" class="flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-slate-700 bg-slate-800/60">
+          <span class="w-2.5 h-2.5 rounded-full bg-violet-400 inline-block"></span>
+          <span id="p2-name" class="font-medium text-violet-200 max-w-[80px] truncate">자돌</span>
+          <span id="p2-cap" class="font-mono-num text-violet-300 font-semibold">0</span>
+          <span id="p2-clock" class="font-mono-num text-[11px] text-slate-300 hidden"></span>
+        </span>
+      </div>
+    </div>
+
+    <div class="hud-panel rounded-xl px-2 py-1.5 flex items-center gap-1.5 pointer-events-auto">
+      <button id="btn-match" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-sky-500/20 text-sky-200 border border-sky-400/40 hover:bg-sky-500/30 transition">
+        대국 참여
+      </button>
+      <div class="relative">
+        <button id="btn-rec-menu" class="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700 transition">
+          영상 촬영
+        </button>
+        <div id="rec-popover" class="hidden absolute right-0 mt-1.5 w-60 hud-panel rounded-xl p-3 space-y-2.5 z-30">
+          <div class="text-xs font-semibold text-slate-100">대국 영상 녹화 설정</div>
+          <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+            <span>대국 정보 오버레이</span>
+            <input id="opt-overlay" type="checkbox" checked class="accent-sky-400" />
+          </label>
+          <label class="flex items-center justify-between text-xs text-slate-300 cursor-pointer">
+            <span>마이크 음성 포함</span>
+            <input id="opt-mic" type="checkbox" class="accent-sky-400" />
+          </label>
+          <button id="btn-rec-start" class="w-full py-1.5 rounded-lg text-xs font-semibold bg-rose-600 hover:bg-rose-500 text-white transition">
+            녹화 시작
+          </button>
+        </div>
+      </div>
+      <div id="rec-active" class="hidden flex items-center gap-1.5 px-2 py-1 rounded-lg bg-rose-950/90 border border-rose-500/60 text-xs">
+        <span class="w-2 h-2 rounded-full bg-rose-500 inline-block"></span>
+        <span id="rec-timer" class="font-mono-num text-rose-200">00:00</span>
+        <button id="btn-rec-pause" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 hover:bg-slate-700 text-[11px]">일시정지</button>
+        <button id="btn-rec-stop" class="px-1.5 py-0.5 rounded bg-rose-600 text-white hover:bg-rose-500 text-[11px]">정지</button>
+      </div>
+      <button id="btn-shot" title="PNG 스크린샷 저장" class="px-2 py-1.5 rounded-lg text-xs bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700 transition">
+        스샷
+      </button>
+      <button id="btn-toggle-dock" title="하단 도구 숨기기 (H)" class="px-2 py-1.5 rounded-lg text-xs bg-slate-800 text-slate-300 border border-slate-700 hover:bg-slate-700 transition">
+        H
+      </button>
+    </div>
+  </header>
+
+  <!-- 알림 배너 -->
+  <div id="toast" class="fixed top-20 left-1/2 -translate-x-1/2 z-30 pointer-events-none hidden hud-panel rounded-lg px-3.5 py-1.5 text-xs text-slate-100"></div>
+
+  <!-- 종료 배너 -->
+  <div id="gameover-banner" class="hidden fixed inset-0 z-30 flex items-center justify-center p-4" style="background: rgba(2,6,23,0.65);">
+    <div class="hud-panel rounded-2xl p-6 w-full max-w-sm text-center space-y-3">
+      <div class="text-xs font-mono-num text-sky-300 uppercase">Game Over</div>
+      <h2 id="go-title" class="font-display text-xl font-bold text-slate-100"></h2>
+      <p id="go-detail" class="text-xs text-slate-300 leading-relaxed"></p>
+      <div class="flex justify-center gap-2 pt-2">
+        <button id="go-reset" class="px-4 py-2 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400">새 대국</button>
+        <button id="go-close" class="px-4 py-2 rounded-lg text-xs bg-slate-800 text-slate-200 hover:bg-slate-700">판 계속 보기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 하단 컨트롤 독 -->
+  <footer id="bottom-dock" class="fixed bottom-3 left-1/2 -translate-x-1/2 z-20 max-w-[96vw]">
+    <div class="hud-panel rounded-xl px-3 py-2 flex flex-wrap items-center justify-center gap-2 text-xs">
+      <label class="flex items-center gap-1.5 text-slate-300">
+        <span>크기</span>
+        <select id="sel-size" class="bg-slate-800 border border-slate-700 rounded-md px-1.5 py-1 text-slate-100 font-mono-num text-xs"></select>
+      </label>
+
+      <div class="flex rounded-lg overflow-hidden border border-slate-700">
+        <button id="mode-free" class="px-2.5 py-1 bg-sky-500/25 text-sky-200 font-medium">자유</button>
+        <button id="mode-gravity" class="px-2.5 py-1 bg-slate-800 text-slate-400 hover:text-slate-200">중력</button>
+      </div>
+
+      <div id="slice-wrap" class="flex items-center gap-2 px-2 py-0.5 rounded-lg bg-slate-900/80 border border-slate-700/80">
+        <span class="text-slate-400">Z층</span>
+        <input id="z-slider" type="range" min="-1" max="4" value="-1" class="z-slicer w-24" />
+        <span id="z-label" class="font-mono-num text-sky-300 w-9 text-center">전체</span>
+      </div>
+
+      <div class="flex items-center gap-1">
+        <button id="btn-undo" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700">무르기</button>
+        <button id="btn-pass" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700">패스</button>
+        <button id="btn-resign" class="px-2.5 py-1 rounded-lg bg-slate-800 text-rose-300 border border-rose-500/30 hover:bg-rose-950/60">기권</button>
+        <button id="btn-reset" class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-200 border border-slate-700 hover:bg-slate-700">초기화</button>
+      </div>
+
+      <span id="hover-coord" class="font-mono-num text-[11px] text-slate-400 min-w-[78px] text-center">좌표 -</span>
+    </div>
+  </footer>
+
+  <!-- 대국 참여 모달 -->
+  <div id="match-modal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4" style="background: rgba(2,6,23,0.75);">
+    <div class="hud-panel rounded-2xl w-full max-w-md p-5 space-y-4">
+      <div class="flex items-center justify-between border-b border-slate-700/80 pb-2.5">
+        <h3 class="font-display text-base font-bold text-slate-100">대국 참여 설정</h3>
+        <button id="match-close" class="text-slate-400 hover:text-slate-100 text-sm px-2 py-1">닫기</button>
+      </div>
+
+      <div class="grid grid-cols-3 gap-1.5 text-xs">
+        <button data-tab="local" class="match-tab py-1.5 rounded-lg border border-sky-400/60 bg-sky-500/20 text-sky-200 font-medium">로컬 2인</button>
+        <button data-tab="ai" class="match-tab py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-300">AI 대국</button>
+        <button data-tab="room" class="match-tab py-1.5 rounded-lg border border-slate-700 bg-slate-800 text-slate-300">멀티탭 방</button>
+      </div>
+
+      <div class="space-y-2.5 text-xs">
+        <div class="grid grid-cols-2 gap-2">
+          <label class="space-y-1">
+            <span class="text-slate-400">청돌(P1) 이름</span>
+            <input id="in-p1" value="청돌" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+          </label>
+          <label class="space-y-1">
+            <span class="text-slate-400">자돌(P2) 이름</span>
+            <input id="in-p2" value="자돌" class="w-full rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 text-slate-100" />
+          </label>
+        </div>
+
+        <label class="flex items-center justify-between text-slate-300">
+          <span>대국자별 제한 시간</span>
+          <select id="in-clock" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-slate-100 font-mono-num">
+            <option value="0">제한 없음</option>
+            <option value="300">5분</option>
+            <option value="600">10분</option>
+            <option value="1200">20분</option>
+          </select>
+        </label>
+
+        <div id="tab-ai-opts" class="hidden space-y-2 pt-1 border-t border-slate-800">
+          <div class="flex items-center justify-between">
+            <span class="text-slate-400">내 돌 색상</span>
+            <select id="in-human-seat" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-slate-100">
+              <option value="1">청돌 (선공)</option>
+              <option value="2">자돌 (후공)</option>
+            </select>
+          </div>
+          <div class="flex items-center justify-between">
+            <span class="text-slate-400">AI 난이도</span>
+            <select id="in-ai-diff" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-slate-100">
+              <option value="easy">초급</option>
+              <option value="medium" selected>중급</option>
+              <option value="hard">고급</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="tab-room-opts" class="hidden space-y-2.5 pt-1 border-t border-slate-800">
+          <p class="text-[11px] text-slate-400 leading-relaxed">
+            같은 브라우저의 새 탭에서 초대 링크나 방 코드를 입력해 실시간 대국·관전에 참여합니다.
+          </p>
+          <div class="flex gap-2">
+            <input id="in-room-code" placeholder="방 코드 (예: GO-1234)" class="flex-1 rounded-lg bg-slate-900 border border-slate-700 px-2.5 py-1.5 font-mono-num uppercase text-slate-100" />
+            <select id="in-room-seat" class="rounded-lg bg-slate-900 border border-slate-700 px-2 py-1 text-slate-100">
+              <option value="2">자돌 참가</option>
+              <option value="1">청돌 참가</option>
+              <option value="0">관전</option>
+            </select>
+          </div>
+          <div class="flex gap-2">
+            <button id="btn-room-create" class="flex-1 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold hover:bg-sky-400">방 만들기</button>
+            <button id="btn-room-join" class="flex-1 py-1.5 rounded-lg bg-violet-500 text-white font-semibold hover:bg-violet-400">참가하기</button>
+          </div>
+          <div id="room-status" class="hidden text-[11px] text-emerald-300 bg-emerald-950/50 border border-emerald-500/30 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+            <span id="room-status-text"></span>
+            <button id="btn-room-leave" class="text-rose-300 underline ml-2">나가기</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="match-apply-wrap" class="flex justify-end gap-2 pt-2 border-t border-slate-800">
+        <button id="btn-match-apply" class="px-4 py-1.5 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400">적용 및 새 대국</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 녹화 미리보기 모달 -->
+  <div id="clip-modal" class="hidden fixed inset-0 z-40 flex items-center justify-center p-4" style="background: rgba(2,6,23,0.82);">
+    <div class="hud-panel rounded-2xl w-full max-w-xl p-5 space-y-3">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="font-display text-base font-bold text-slate-100">녹화 영상 미리보기</h3>
+          <div id="clip-meta" class="text-[11px] text-slate-400 font-mono-num"></div>
+        </div>
+        <button id="clip-close" class="text-slate-400 hover:text-slate-100 text-sm px-2 py-1">닫기</button>
+      </div>
+      <video id="clip-video" controls class="w-full rounded-lg bg-slate-950 max-h-[55vh]"></video>
+      <div class="flex justify-end gap-2">
+        <a id="clip-download" download="cubicgo-match.webm" class="px-4 py-2 rounded-lg text-xs font-semibold bg-sky-500 text-slate-950 hover:bg-sky-400">영상 다운로드</a>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+    const BOARD_SIZES = [3, 5, 7, 9, 11, 13, 15, 17, 19];
+    const COL_LABELS = 'ABCDEFGHJKLMNOPQRST'; // I 제외 표준 바둑 표기
+    const EMPTY = 0, P1 = 1, P2 = 2;
+
+    const formatCoord = (x, y, z) => `${COL_LABELS[x] ?? x + 1}${y + 1}·Z${z + 1}`;
+    const formatClock = (sec) => {
+      const s = Math.max(0, Math.floor(sec));
+      return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. BoardState: Int8Array 평탄화 + 이웃 캐시 + 64비트 Zobrist + Delta Undo
+    // -------------------------------------------------------------------------
+    class BoardState {
+      constructor(size = 5) {
+        this.size = size;
+        this.total = size * size * size;
+        this.cells = new Int8Array(this.total);
+        this.neighbors = this.buildNeighborCache(size);
+        this.zobrist = this.buildZobristTable(this.total);
+        this.hash = 0n;
+        this.historyHashes = new Set([0n]);
+        this.undoStack = [];
+        this.moves = [];
+        this.captures = { 1: 0, 2: 0 };
+        this.currentPlayer = P1;
+        this.consecutivePasses = 0;
+        this.stoneCount = 0;
+        this.lastMove = null;
+        this.gameOver = false;
+        this.resignedBy = null;
+      }
+
+      idx(x, y, z) { return x + this.size * (y + this.size * z); }
+      coords(i) {
+        const s = this.size;
+        const x = i % s;
+        const yz = (i - x) / s;
+        const y = yz % s;
+        const z = (yz - y) / s;
+        return { x, y, z };
+      }
+
+      // 오픈소스 확장 포인트: 다이아몬드/BCC 격자는 이 배열 오프셋만 교체하면 됩니다.
+      buildNeighborCache(s) {
+        const dirs = [[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+        const cache = new Array(s * s * s);
+        for (let z = 0; z < s; z++) {
+          for (let y = 0; y < s; y++) {
+            for (let x = 0; x < s; x++) {
+              const list = [];
+              for (const [dx, dy, dz] of dirs) {
+                const nx = x + dx, ny = y + dy, nz = z + dz;
+                if (nx >= 0 && nx < s && ny >= 0 && ny < s && nz >= 0 && nz < s) {
+                  list.push(nx + s * (ny + s * nz));
+                }
+              }
+              cache[x + s * (y + s * z)] = Int32Array.from(list);
+            }
+          }
+        }
+        return cache;
+      }
+
+      buildZobristTable(total) {
+        // 결정론적 splitmix64 시드로 멀티탭 간 동일 해시 보장
+        let state = 0x9e3779b97f4a7c15n;
+        const mask = (1n << 64n) - 1n;
+        const next = () => {
+          state = (state + 0x9e3779b97f4a7c15n) & mask;
+          let z = state;
+          z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & mask;
+          z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & mask;
+          return (z ^ (z >> 31n)) & mask;
+        };
+        const table = new BigUint64Array(total * 2);
+        for (let i = 0; i < table.length; i++) table[i] = next();
+        return table;
+      }
+
+      setCell(i, val) {
+        const old = this.cells[i];
+        if (old === val) return;
+        if (old !== EMPTY) { this.hash ^= this.zobrist[i * 2 + (old - 1)]; this.stoneCount--; }
+        if (val !== EMPTY) { this.hash ^= this.zobrist[i * 2 + (val - 1)]; this.stoneCount++; }
+        this.cells[i] = val;
+      }
+
+      getGravityZ(x, y) {
+        for (let z = 0; z < this.size; z++) {
+          if (this.cells[this.idx(x, y, z)] === EMPTY) return z;
+        }
+        return -1;
+      }
+
+      reset(newSize = this.size) {
+        const next = new BoardState(newSize);
+        Object.assign(this, next);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. RuleEngine: 무할당(Zero-GC) 스탬프 BFS + 포획 + 자살/슈퍼코 + 계가
+    // -------------------------------------------------------------------------
+    class RuleEngine {
+      constructor(maxTotal = 19 * 19 * 19) {
+        this.visitStamp = new Int32Array(maxTotal);
+        this.libStamp = new Int32Array(maxTotal);
+        this.queue = new Int32Array(maxTotal);
+        this.stamp = 1;
+      }
+
+      nextStamp() {
+        this.stamp++;
+        if (this.stamp >= 0x7fffffff) {
+          this.visitStamp.fill(0);
+          this.libStamp.fill(0);
+          this.stamp = 1;
+        }
+        return this.stamp;
+      }
+
+      scanGroup(board, startIdx) {
+        const color = board.cells[startIdx];
+        if (color === EMPTY) return { stones: [], liberties: 0 };
+        const st = this.nextStamp();
+        let head = 0, tail = 0, liberties = 0;
+        const stones = [];
+        this.queue[tail++] = startIdx;
+        this.visitStamp[startIdx] = st;
+        while (head < tail) {
+          const cur = this.queue[head++];
+          stones.push(cur);
+          const nbs = board.neighbors[cur];
+          for (let k = 0; k < nbs.length; k++) {
+            const nb = nbs[k];
+            const nc = board.cells[nb];
+            if (nc === EMPTY) {
+              if (this.libStamp[nb] !== st) {
+                this.libStamp[nb] = st;
+                liberties++;
+              }
+            } else if (nc === color && this.visitStamp[nb] !== st) {
+              this.visitStamp[nb] = st;
+              this.queue[tail++] = nb;
+            }
+          }
+        }
+        return { stones, liberties };
+      }
+
+      inspectMove(board, idx, player = board.currentPlayer) {
+        if (board.gameOver) return { legal: false, reason: '종료된 대국입니다.' };
+        if (board.cells[idx] !== EMPTY) return { legal: false, reason: '이미 돌이 놓인 자리입니다.' };
+        const opp = player === P1 ? P2 : P1;
+        const captured = [];
+        const seenCap = new Set();
+
+        board.setCell(idx, player);
+        const nbs = board.neighbors[idx];
+        for (let k = 0; k < nbs.length; k++) {
+          const nb = nbs[k];
+          if (board.cells[nb] === opp && !seenCap.has(nb)) {
+            const g = this.scanGroup(board, nb);
+            if (g.liberties === 0) {
+              for (const s of g.stones) { seenCap.add(s); captured.push(s); }
+            }
+          }
+        }
+        for (const s of captured) board.setCell(s, EMPTY);
+        const own = this.scanGroup(board, idx);
+        const nextHash = board.hash;
+        for (const s of captured) board.setCell(s, opp);
+        board.setCell(idx, EMPTY);
+
+        if (own.liberties === 0) return { legal: false, reason: '자살 수는 둘 수 없습니다.' };
+        if (board.historyHashes.has(nextHash)) return { legal: false, reason: '동형반복(Superko) 금지입니다.' };
+        return { legal: true, captured, liberties: own.liberties, nextHash };
+      }
+
+      applyMove(board, idx) {
+        const player = board.currentPlayer;
+        const opp = player === P1 ? P2 : P1;
+        const check = this.inspectMove(board, idx, player);
+        if (!check.legal) return check;
+
+        const prevHash = board.hash;
+        const rec = {
+          type: 'place', idx, player, prevHash,
+          prevLastMove: board.lastMove,
+          prevPasses: board.consecutivePasses,
+          captured: check.captured,
+          addedHash: check.nextHash,
+        };
+        board.setCell(idx, player);
+        for (const s of check.captured) board.setCell(s, EMPTY);
+        board.captures[player] += check.captured.length;
+        board.historyHashes.add(board.hash);
+        board.undoStack.push(rec);
+        board.moves.push({ type: 'place', idx, player, capturedCount: check.captured.length });
+        board.lastMove = idx;
+        board.consecutivePasses = 0;
+        board.currentPlayer = opp;
+        return { legal: true, captured: check.captured, liberties: check.liberties };
+      }
+
+      applyPass(board) {
+        if (board.gameOver) return;
+        const player = board.currentPlayer;
+        board.undoStack.push({
+          type: 'pass', player,
+          prevLastMove: board.lastMove,
+          prevPasses: board.consecutivePasses,
+        });
+        board.moves.push({ type: 'pass', player });
+        board.consecutivePasses++;
+        board.currentPlayer = player === P1 ? P2 : P1;
+        if (board.consecutivePasses >= 2) board.gameOver = true;
+      }
+
+      applyResign(board, player = board.currentPlayer) {
+        if (board.gameOver) return;
+        board.gameOver = true;
+        board.resignedBy = player;
+      }
+
+      undo(board) {
+        const rec = board.undoStack.pop();
+        if (!rec) return false;
+        board.gameOver = false;
+        board.resignedBy = null;
+        board.moves.pop();
+        board.lastMove = rec.prevLastMove;
+        board.consecutivePasses = rec.prevPasses;
+        board.currentPlayer = rec.player;
+        if (rec.type === 'place') {
+          const opp = rec.player === P1 ? P2 : P1;
+          board.historyHashes.delete(rec.addedHash);
+          board.setCell(rec.idx, EMPTY);
+          for (const s of rec.captured) board.setCell(s, opp);
+          board.captures[rec.player] -= rec.captured.length;
+        }
+        return true;
+      }
+
+      computeScore(board, reason = 'score') {
+        if (reason === 'resign' && board.resignedBy) {
+          const winner = board.resignedBy === P1 ? P2 : P1;
+          return { winner, p1: 0, p2: 0, reason: 'resign' };
+        }
+        let t1 = 0, t2 = 0, s1 = 0, s2 = 0;
+        const st = this.nextStamp();
+        for (let i = 0; i < board.total; i++) {
+          const c = board.cells[i];
+          if (c === P1) s1++;
+          else if (c === P2) s2++;
+          else if (this.visitStamp[i] !== st) {
+            let head = 0, tail = 0, touch1 = false, touch2 = false;
+            this.queue[tail++] = i;
+            this.visitStamp[i] = st;
+            while (head < tail) {
+              const cur = this.queue[head++];
+              const nbs = board.neighbors[cur];
+              for (let k = 0; k < nbs.length; k++) {
+                const nb = nbs[k];
+                const nc = board.cells[nb];
+                if (nc === P1) touch1 = true;
+                else if (nc === P2) touch2 = true;
+                else if (this.visitStamp[nb] !== st) {
+                  this.visitStamp[nb] = st;
+                  this.queue[tail++] = nb;
+                }
+              }
+            }
+            if (touch1 && !touch2) t1 += tail;
+            else if (touch2 && !touch1) t2 += tail;
+          }
+        }
+        const p1 = s1 + t1 + board.captures[1];
+        const p2 = s2 + t2 + board.captures[2];
+        const winner = p1 > p2 ? P1 : p2 > p1 ? P2 : 0;
+        return { winner, p1, p2, reason };
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. TacticalGoAI: 대형 판 대응 후보 샘플링 기반 전술 AI 플러그인
+    // -------------------------------------------------------------------------
+    class TacticalGoAI {
+      constructor() { this.name = 'CubicTactical AI'; }
+      chooseMove(board, ruleEngine, player, mode, difficulty = 'medium') {
+        const candidates = [];
+        const s = board.size;
+        const seen = new Set();
+        if (mode === 'gravity') {
+          for (let y = 0; y < s; y++) {
+            for (let x = 0; x < s; x++) {
+              const z = board.getGravityZ(x, y);
+              if (z >= 0) candidates.push(board.idx(x, y, z));
+            }
+          }
+        } else if (board.stoneCount === 0) {
+          const c = Math.floor(s / 2);
+          candidates.push(board.idx(c, c, c));
+        } else {
+          // 대형 19×19×19에서는 돌 주변 이웃만 우선 샘플링해 O(k) 응답 유지
+          for (let i = 0; i < board.total; i++) {
+            if (board.cells[i] === EMPTY) continue;
+            const nbs = board.neighbors[i];
+            for (let k = 0; k < nbs.length; k++) {
+              const nb = nbs[k];
+              if (board.cells[nb] === EMPTY && !seen.has(nb)) {
+                seen.add(nb);
+                candidates.push(nb);
+              }
+            }
+          }
+          if (candidates.length === 0) candidates.push(board.idx(Math.floor(s/2), Math.floor(s/2), Math.floor(s/2)));
+        }
+
+        const cap = difficulty === 'easy' ? 32 : difficulty === 'medium' ? 84 : 180;
+        const pool = candidates.length > cap
+          ? candidates.sort(() => Math.random() - 0.5).slice(0, cap)
+          : candidates;
+
+        let bestIdx = -1, bestScore = -Infinity;
+        const mid = (s - 1) / 2;
+        for (const idx of pool) {
+          const res = ruleEngine.inspectMove(board, idx, player);
+          if (!res.legal) continue;
+          const { x, y, z } = board.coords(idx);
+          const dist = Math.abs(x - mid) + Math.abs(y - mid) + Math.abs(z - mid);
+          let score = res.captured.length * 40 + Math.min(res.liberties, 4) * 3 - dist * 0.6;
+          score += Math.random() * (difficulty === 'easy' ? 18 : difficulty === 'medium' ? 5 : 1.2);
+          if (score > bestScore) { bestScore = score; bestIdx = idx; }
+        }
+        return bestIdx;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. RoomSync: 동일 브라우저 멀티탭 실시간 동기화 (BroadcastChannel + localStorage)
+    // -------------------------------------------------------------------------
+    class RoomSync {
+      constructor(onMessage) {
+        this.onMessage = onMessage;
+        this.channel = null;
+        this.code = null;
+        this.clientId = Math.random().toString(36).slice(2, 10);
+      }
+
+      static generateCode() {
+        return `GO-${Math.floor(1000 + Math.random() * 9000)}`;
+      }
+
+      join(code) {
+        this.leave();
+        this.code = code.toUpperCase().trim();
+        this.channel = new BroadcastChannel(`cubicgo-room:${this.code}`);
+        this.channel.onmessage = (e) => {
+          if (e.data && e.data.from !== this.clientId) this.onMessage(e.data);
+        };
+        const snap = localStorage.getItem(`cubicgo_room_${this.code}`);
+        if (snap) {
+          try { this.onMessage({ type: 'snapshot', payload: JSON.parse(snap) }); } catch {}
+        }
+        this.send('hello', {});
+      }
+
+      send(type, payload) {
+        if (!this.channel) return;
+        this.channel.postMessage({ type, payload, from: this.clientId });
+        if (type === 'snapshot') {
+          try { localStorage.setItem(`cubicgo_room_${this.code}`, JSON.stringify(payload)); } catch {}
+        }
+      }
+
+      leave() {
+        if (this.channel) { this.channel.close(); this.channel = null; }
+        this.code = null;
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. MatchRecorder: 오프스크린 HUD 합성 + MediaRecorder 녹화 + PNG 스샷
+    // -------------------------------------------------------------------------
+    class MatchRecorder {
+      constructor(renderer, getSnapshot) {
+        this.renderer = renderer;
+        this.getSnapshot = getSnapshot;
+        this.mediaRecorder = null;
+        this.chunks = [];
+        this.raf = null;
+        this.micStream = null;
+        this.startedAt = 0;
+        this.state = 'idle';
+        this.compCanvas = document.createElement('canvas');
+        this.compCtx = this.compCanvas.getContext('2d');
+      }
+
+      async start({ includeOverlay = true, includeMic = false } = {}) {
+        const glCanvas = this.renderer.getCanvas();
+        this.compCanvas.width = glCanvas.width || 1280;
+        this.compCanvas.height = glCanvas.height || 720;
+
+        const drawFrame = () => {
+          this.renderer.renderSync();
+          const ctx = this.compCtx;
+          ctx.drawImage(glCanvas, 0, 0, this.compCanvas.width, this.compCanvas.height);
+          if (includeOverlay) {
+            const s = this.getSnapshot();
+            ctx.fillStyle = 'rgba(15,23,42,0.78)';
+            ctx.fillRect(16, 16, 460, 44);
+            ctx.fillStyle = '#e2e8f0';
+            ctx.font = 'bold 16px sans-serif';
+            ctx.fillText(`CubicGo 3D  ${s.size}×${s.size}×${s.size}  |  ${s.p1Name} ${s.p1Cap} vs ${s.p2Cap} ${s.p2Name}`, 28, 43);
+            ctx.fillStyle = 'rgba(15,23,42,0.72)';
+            ctx.fillRect(16, this.compCanvas.height - 46, 220, 30);
+            ctx.fillStyle = '#38bdf8';
+            ctx.font = '13px monospace';
+            ctx.fillText(`${s.moves}수 · ${s.turnLabel}`, 28, this.compCanvas.height - 26);
+          }
+          if (this.state !== 'idle') this.raf = requestAnimationFrame(drawFrame);
+        };
+
+        const stream = this.compCanvas.captureStream(30);
+        if (includeMic) {
+          try {
+            this.micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            this.micStream.getAudioTracks().forEach((t) => stream.addTrack(t));
+          } catch {}
+        }
+
+        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
+          ? 'video/webm;codecs=vp9'
+          : MediaRecorder.isTypeSupported('video/webm') ? 'video/webm' : 'video/mp4';
+
+        this.chunks = [];
+        this.mediaRecorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 3_500_000 });
+        this.mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) this.chunks.push(e.data); };
+        this.state = 'recording';
+        this.startedAt = Date.now();
+        this.mediaRecorder.start(250);
+        drawFrame();
+      }
+
+      togglePause() {
+        if (!this.mediaRecorder) return;
+        if (this.state === 'recording') { this.mediaRecorder.pause(); this.state = 'paused'; }
+        else if (this.state === 'paused') { this.mediaRecorder.resume(); this.state = 'recording'; }
+      }
+
+      stop() {
+        return new Promise((resolve) => {
+          if (!this.mediaRecorder) return resolve(null);
+          const mr = this.mediaRecorder;
+          const mime = mr.mimeType || 'video/webm';
+          mr.onstop = () => {
+            if (this.raf) cancelAnimationFrame(this.raf);
+            if (this.micStream) { this.micStream.getTracks().forEach((t) => t.stop()); this.micStream = null; }
+            const blob = new Blob(this.chunks, { type: mime });
+            const dur = (Date.now() - this.startedAt) / 1000;
+            this.state = 'idle';
+            this.mediaRecorder = null;
+            resolve({ url: URL.createObjectURL(blob), size: blob.size, duration: dur, ext: mime.includes('mp4') ? 'mp4' : 'webm' });
+          };
+          mr.stop();
+        });
+      }
+
+      takeScreenshot() {
+        this.renderer.renderSync();
+        const url = this.renderer.getCanvas().toDataURL('image/png');
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `cubicgo-3d-${Date.now()}.png`;
+        a.click();
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Renderer3D: GPU InstancedMesh 풀링 (19×19×19 = 6,859 교차점 고속 렌더링)
+    // -------------------------------------------------------------------------
+    class Renderer3D {
+      constructor(container, onHover, onPick) {
+        this.container = container;
+        this.onHover = onHover;
+        this.onPick = onPick;
+        this.scene = new THREE.Scene();
+        this.scene.background = new THREE.Color('#0f172a');
+        this.camera = new THREE.PerspectiveCamera(42, container.clientWidth / container.clientHeight, 0.1, 200);
+        this.camera.position.set(10.5, 9.5, 11.5);
+
+        this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+        this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        this.renderer.setSize(container.clientWidth, container.clientHeight);
+        container.appendChild(this.renderer.domElement);
+
+        this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+        this.controls.enableDamping = true;
+        this.controls.dampingFactor = 0.07;
+        this.controls.minDistance = 4;
+        this.controls.maxDistance = 32;
+
+        this.scene.add(new THREE.AmbientLight('#cbd5e1', 0.85));
+        const key = new THREE.DirectionalLight('#f8fafc', 1.25);
+        key.position.set(12, 18, 10);
+        this.scene.add(key);
+        const rim = new THREE.DirectionalLight('#38bdf8', 0.55);
+        rim.position.set(-10, -8, -12);
+        this.scene.add(rim);
+
+        this.gridGroup = new THREE.Group();
+        this.scene.add(this.gridGroup);
+
+        this.matP1 = new THREE.MeshStandardMaterial({ color: '#38bdf8', roughness: 0.25, metalness: 0.35, emissive: '#0c4a6e', emissiveIntensity: 0.45 });
+        this.matP2 = new THREE.MeshStandardMaterial({ color: '#a78bfa', roughness: 0.25, metalness: 0.35, emissive: '#3b0764', emissiveIntensity: 0.45 });
+        this.matP1Dim = new THREE.MeshStandardMaterial({ color: '#38bdf8', transparent: true, opacity: 0.12, depthWrite: false });
+        this.matP2Dim = new THREE.MeshStandardMaterial({ color: '#a78bfa', transparent: true, opacity: 0.12, depthWrite: false });
+
+        this.ghostMesh = new THREE.Mesh(
+          new THREE.SphereGeometry(0.36, 18, 18),
+          new THREE.MeshStandardMaterial({ color: '#38bdf8', transparent: true, opacity: 0.48, depthWrite: false })
+        );
+        this.ghostMesh.visible = false;
+        this.scene.add(this.ghostMesh);
+
+        this.lastRing = new THREE.Mesh(
+          new THREE.RingGeometry(0.42, 0.52, 24),
+          new THREE.MeshBasicMaterial({ color: '#f8fafc', side: THREE.DoubleSide })
+        );
+        this.lastRing.visible = false;
+        this.scene.add(this.lastRing);
+
+        this.raycaster = new THREE.Raycaster();
+        this.pointer = new THREE.Vector2();
+        this.dummy = new THREE.Object3D();
+        this.size = 5;
+        this.spacing = 1.4;
+        this.mode = 'free';
+        this.sliceLayer = -1;
+        this.hitMesh = null;
+        this.pools = {};
+        this.dragStart = { x: 0, y: 0 };
+
+        this.bindEvents();
+        this.animate = this.animate.bind(this);
+        this.raf = requestAnimationFrame(this.animate);
+      }
+
+      getCanvas() { return this.renderer.domElement; }
+      renderSync() { this.renderer.render(this.scene, this.camera); }
+
+      gridToWorld(x, y, z) {
+        const off = (this.size - 1) / 2;
+        return new THREE.Vector3((x - off) * this.spacing, (z - off) * this.spacing, (y - off) * this.spacing);
+      }
+
+      rebuildBoard(size, mode, sliceLayer) {
+        this.size = size;
+        this.mode = mode;
+        this.sliceLayer = sliceLayer;
+        this.spacing = size > 9 ? 8.8 / (size - 1) : size >= 7 ? 1.15 : 1.45;
+        const radius = this.spacing * 0.34;
+        const seg = size >= 13 ? 14 : 20;
+
+        while (this.gridGroup.children.length) {
+          const ch = this.gridGroup.children.pop();
+          if (ch.geometry) ch.geometry.dispose();
+        }
+        for (const k of Object.keys(this.pools)) {
+          this.scene.remove(this.pools[k]);
+          this.pools[k].geometry.dispose();
+        }
+        this.pools = {};
+
+        // 입방 격자 선 (대형 11+ 판은 외곽 기둥과 층 프레임으로 시인성 확보)
+        const half = ((size - 1) * this.spacing) / 2;
+        const pts = [];
+        const addLine = (a, b) => pts.push(a.x, a.y, a.z, b.x, b.y, b.z);
+        for (let z = 0; z < size; z++) {
+          const isFocus = sliceLayer === z || sliceLayer === -1 && (size <= 9 || z === 0 || z === size - 1);
+          if (!isFocus) continue;
+          const wy = (z - (size - 1) / 2) * this.spacing;
+          for (let i = 0; i < size; i++) {
+            const p = (i - (size - 1) / 2) * this.spacing;
+            addLine(new THREE.Vector3(-half, wy, p), new THREE.Vector3(half, wy, p));
+            addLine(new THREE.Vector3(p, wy, -half), new THREE.Vector3(p, wy, half));
+          }
+        }
+        for (let x = 0; x < size; x++) {
+          for (let y = 0; y < size; y++) {
+            const isEdge = x === 0 || x === size - 1 || y === 0 || y === size - 1;
+            if (size >= 11 && !isEdge) continue;
+            const wx = (x - (size - 1) / 2) * this.spacing;
+            const wz = (y - (size - 1) / 2) * this.spacing;
+            addLine(new THREE.Vector3(wx, -half, wz), new THREE.Vector3(wx, half, wz));
+          }
+        }
+        const geoLine = new THREE.BufferGeometry();
+        geoLine.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
+        this.gridGroup.add(new THREE.LineSegments(geoLine, new THREE.LineBasicMaterial({ color: '#334155', transparent: true, opacity: size >= 11 ? 0.55 : 0.72 })));
+
+        // Z 슬라이스 하이라이트 판
+        if (sliceLayer >= 0 && sliceLayer < size) {
+          const planeY = (sliceLayer - (size - 1) / 2) * this.spacing;
+          const plane = new THREE.Mesh(
+            new THREE.PlaneGeometry(half * 2 + this.spacing * 0.4, half * 2 + this.spacing * 0.4),
+            new THREE.MeshBasicMaterial({ color: '#38bdf8', transparent: true, opacity: 0.08, side: THREE.DoubleSide, depthWrite: false })
+          );
+          plane.rotation.x = -Math.PI / 2;
+          plane.position.y = planeY;
+          this.gridGroup.add(plane);
+        }
+
+        // 히트 프록시 (중력 모드는 X×Y 열만, 자유 모드는 현재 슬라이스 층 또는 전체)
+        this.hitCoords = [];
+        const hitGeo = new THREE.SphereGeometry(radius * 0.9, 8, 8);
+        const hitMat = new THREE.MeshBasicMaterial({ visible: false });
+        if (mode === 'gravity') {
+          for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) this.hitCoords.push({ x, y, z: 0 });
+        } else if (sliceLayer >= 0) {
+          for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) this.hitCoords.push({ x, y, z: sliceLayer });
+        } else {
+          for (let z = 0; z < size; z++) for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) this.hitCoords.push({ x, y, z });
+        }
+        this.hitMesh = new THREE.InstancedMesh(hitGeo, hitMat, this.hitCoords.length);
+        this.hitCoords.forEach((c, i) => {
+          this.dummy.position.copy(this.gridToWorld(c.x, c.y, c.z));
+          this.dummy.scale.set(1, 1, 1);
+          this.dummy.updateMatrix();
+          this.hitMesh.setMatrixAt(i, this.dummy.matrix);
+        });
+        this.hitMesh.instanceMatrix.needsUpdate = true;
+        this.gridGroup.add(this.hitMesh);
+
+        // InstancedMesh 돌 풀 생성
+        const max = size * size * size;
+        const sGeo = new THREE.SphereGeometry(radius, seg, seg);
+        for (const [key, mat] of [['p1', this.matP1], ['p2', this.matP2], ['p1d', this.matP1Dim], ['p2d', this.matP2Dim]]) {
+          const im = new THREE.InstancedMesh(sGeo, mat, max);
+          im.count = 0;
+          this.scene.add(im);
+          this.pools[key] = im;
+        }
+        this.ghostMesh.scale.setScalar(radius / 0.36);
+        this.lastRing.scale.setScalar(radius / 0.36);
+      }
+
+      syncBoard(board, sliceLayer) {
+        const counts = { p1: 0, p2: 0, p1d: 0, p2d: 0 };
+        for (let i = 0; i < board.total; i++) {
+          const c = board.cells[i];
+          if (c === EMPTY) continue;
+          const { x, y, z } = board.coords(i);
+          const dimmed = sliceLayer >= 0 && z !== sliceLayer;
+          const key = c === P1 ? (dimmed ? 'p1d' : 'p1') : (dimmed ? 'p2d' : 'p2');
+          const im = this.pools[key];
+          this.dummy.position.copy(this.gridToWorld(x, y, z));
+          this.dummy.scale.set(1, 1, 1);
+          this.dummy.updateMatrix();
+          im.setMatrixAt(counts[key]++, this.dummy.matrix);
+        }
+        for (const k of Object.keys(counts)) {
+          this.pools[k].count = counts[k];
+          this.pools[k].instanceMatrix.needsUpdate = true;
+        }
+        if (board.lastMove !== null) {
+          const { x, y, z } = board.coords(board.lastMove);
+          this.lastRing.position.copy(this.gridToWorld(x, y, z));
+          this.lastRing.visible = true;
+        } else {
+          this.lastRing.visible = false;
+        }
+      }
+
+      setGhost(coord, player) {
+        if (!coord) { this.ghostMesh.visible = false; return; }
+        this.ghostMesh.position.copy(this.gridToWorld(coord.x, coord.y, coord.z));
+        this.ghostMesh.material.color.set(player === P1 ? '#38bdf8' : '#a78bfa');
+        this.ghostMesh.visible = true;
+      }
+
+      pick(clientX, clientY) {
+        if (!this.hitMesh) return null;
+        const rect = this.renderer.domElement.getBoundingClientRect();
+        this.pointer.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        this.pointer.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+        this.raycaster.setFromCamera(this.pointer, this.camera);
+        const hits = this.raycaster.intersectObject(this.hitMesh, false);
+        if (!hits.length || hits[0].instanceId === undefined) return null;
+        return this.hitCoords[hits[0].instanceId] ?? null;
+      }
+
+      bindEvents() {
+        const dom = this.renderer.domElement;
+        dom.addEventListener('pointerdown', (e) => { this.dragStart = { x: e.clientX, y: e.clientY }; });
+        dom.addEventListener('pointermove', (e) => this.onHover(this.pick(e.clientX, e.clientY)));
+        dom.addEventListener('pointerleave', () => this.onHover(null));
+        dom.addEventListener('pointerup', (e) => {
+          if (e.button !== 0) return;
+          if (Math.hypot(e.clientX - this.dragStart.x, e.clientY - this.dragStart.y) > 5) return;
+          const hit = this.pick(e.clientX, e.clientY);
+          if (hit) this.onPick(hit);
+        });
+        window.addEventListener('resize', () => {
+          this.camera.aspect = this.container.clientWidth / this.container.clientHeight;
+          this.camera.updateProjectionMatrix();
+          this.renderer.setSize(this.container.clientWidth, this.container.clientHeight);
+        });
+      }
+
+      animate() {
+        this.raf = requestAnimationFrame(this.animate);
+        this.controls.update();
+        if (this.lastRing.visible) this.lastRing.lookAt(this.camera.position);
+        this.renderer.render(this.scene, this.camera);
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. GameController: 상태·규칙·AI·방 동기화·녹화 통합 조율
+    // -------------------------------------------------------------------------
+    class GameController {
+      constructor() {
+        this.board = new BoardState(5);
+        this.rules = new RuleEngine();
+        this.ai = new TacticalGoAI();
+        this.mode = 'free';
+        this.sliceLayer = -1;
+        this.matchType = 'local'; // 'local' | 'ai' | 'room'
+        this.mySeat = 1; // 1 | 2 | 0(관전)
+        this.aiDifficulty = 'medium';
+        this.names = { 1: '청돌', 2: '자돌' };
+        this.clockLimit = 0;
+        this.clocks = { 1: 0, 2: 0 };
+        this.clockInterval = null;
+        this.roomSync = new RoomSync((msg) => this.handleRoomMessage(msg));
+        this.renderer = new Renderer3D(
+          document.getElementById('stage'),
+          (c) => this.handleHover(c),
+          (c) => this.handlePick(c)
+        );
+        this.recorder = new MatchRecorder(this.renderer, () => ({
+          size: this.board.size,
+          p1Name: this.names[1], p2Name: this.names[2],
+          p1Cap: this.board.captures[1], p2Cap: this.board.captures[2],
+          moves: this.board.moves.length,
+          turnLabel: this.board.gameOver ? '종료' : `${this.names[this.board.currentPlayer]} 차례`,
+        }));
+        this.bindUI();
+        this.syncAll(true);
+        const urlRoom = new URLSearchParams(location.search).get('room');
+        if (urlRoom) {
+          this.matchType = 'room';
+          this.mySeat = 2;
+          this.roomSync.join(urlRoom);
+          this.toast(`대국 방 ${urlRoom.toUpperCase()} 참가`);
+        }
+      }
+
+      registerAI(plugin) { this.ai = plugin; }
+
+      toast(msg) {
+        const el = document.getElementById('toast');
+        el.textContent = msg;
+        el.classList.remove('hidden');
+        clearTimeout(this._toastTimer);
+        this._toastTimer = setTimeout(() => el.classList.add('hidden'), 2000);
+      }
+
+      canLocalAct() {
+        if (this.board.gameOver) return false;
+        if (this.matchType === 'ai') return this.board.currentPlayer === this.mySeat;
+        if (this.matchType === 'room') return this.board.currentPlayer === this.mySeat;
+        return true;
+      }
+
+      handleHover(coord) {
+        const lbl = document.getElementById('hover-coord');
+        if (!coord || this.board.gameOver) {
+          this.renderer.setGhost(null);
+          lbl.textContent = '좌표 -';
+          return;
+        }
+        const z = this.mode === 'gravity' ? this.board.getGravityZ(coord.x, coord.y) : coord.z;
+        if (z < 0) { this.renderer.setGhost(null); lbl.textContent = '열 가득 참'; return; }
+        this.renderer.setGhost({ x: coord.x, y: coord.y, z }, this.board.currentPlayer);
+        lbl.textContent = formatCoord(coord.x, coord.y, z);
+      }
+
+      handlePick(coord) {
+        if (!this.canLocalAct()) {
+          if (this.matchType === 'room' && this.mySeat === 0) this.toast('관전 모드입니다.');
+          return;
+        }
+        const z = this.mode === 'gravity' ? this.board.getGravityZ(coord.x, coord.y) : coord.z;
+        if (z < 0) return this.toast('이 열은 가득 찼습니다.');
+        const idx = this.board.idx(coord.x, coord.y, z);
+        this.executeMove(idx, true);
+      }
+
+      executeMove(idx, broadcast) {
+        const res = this.rules.applyMove(this.board, idx);
+        if (!res.legal) return this.toast(res.reason);
+        if (res.captured.length > 0) this.toast(`${res.captured.length}점 포획!`);
+        if (broadcast && this.matchType === 'room') {
+          this.roomSync.send('move', { idx });
+          this.broadcastSnapshot();
+        }
+        this.syncAll(false);
+        this.maybeRunAI();
+      }
+
+      maybeRunAI() {
+        if (this.matchType !== 'ai' || this.board.gameOver) return;
+        const aiSeat = this.mySeat === 1 ? 2 : 1;
+        if (this.board.currentPlayer !== aiSeat) return;
+        setTimeout(() => {
+          const mv = this.ai.chooseMove(this.board, this.rules, aiSeat, this.mode, this.aiDifficulty);
+          if (mv >= 0) this.executeMove(mv, false);
+          else { this.rules.applyPass(this.board); this.toast('AI 패스'); this.syncAll(false); }
+        }, 280);
+      }
+
+      broadcastSnapshot() {
+        if (this.matchType !== 'room') return;
+        this.roomSync.send('snapshot', {
+          size: this.board.size, mode: this.mode,
+          names: this.names, clockLimit: this.clockLimit,
+          moves: this.board.moves.map((m) => m.type === 'pass' ? -1 : m.idx),
+        });
+      }
+
+      handleRoomMessage(msg) {
+        if (msg.type === 'move') this.executeMove(msg.payload.idx, false);
+        else if (msg.type === 'pass') { this.rules.applyPass(this.board); this.syncAll(false); }
+        else if (msg.type === 'resign') { this.rules.applyResign(this.board, msg.payload.player); this.syncAll(false); }
+        else if (msg.type === 'undo') { this.rules.undo(this.board); this.syncAll(false); }
+        else if (msg.type === 'hello') { this.broadcastSnapshot(); }
+        else if (msg.type === 'snapshot') {
+          const p = msg.payload;
+          this.names = p.names || this.names;
+          this.mode = p.mode || this.mode;
+          this.clockLimit = p.clockLimit || 0;
+          this.board.reset(p.size || this.board.size);
+          for (const mv of p.moves || []) {
+            if (mv === -1) this.rules.applyPass(this.board);
+            else this.rules.applyMove(this.board, mv);
+          }
+          this.syncAll(true);
+        }
+      }
+
+      resetGame(newSize = this.board.size, broadcast = true) {
+        this.board.reset(newSize);
+        this.clocks = { 1: this.clockLimit, 2: this.clockLimit };
+        this.sliceLayer = this.mode === 'free' && newSize >= 11 ? 0 : -1;
+        this.syncClockTimer();
+        this.syncAll(true);
+        document.getElementById('gameover-banner').classList.add('hidden');
+        if (broadcast && this.matchType === 'room') this.broadcastSnapshot();
+        this.maybeRunAI();
+      }
+
+      syncClockTimer() {
+        clearInterval(this.clockInterval);
+        if (this.clockLimit <= 0) return;
+        this.clockInterval = setInterval(() => {
+          if (this.board.gameOver) return;
+          const p = this.board.currentPlayer;
+          this.clocks[p] = Math.max(0, this.clocks[p] - 1);
+          this.updateHUD();
+          if (this.clocks[p] === 0) {
+            this.rules.applyResign(this.board, p);
+            this.syncAll(false);
+          }
+        }, 1000);
+      }
+
+      syncAll(rebuild) {
+        if (rebuild) this.renderer.rebuildBoard(this.board.size, this.mode, this.sliceLayer);
+        this.renderer.syncBoard(this.board, this.sliceLayer);
+        this.updateHUD();
+      }
+
+      updateHUD() {
+        const b = this.board;
+        const typeTxt = this.matchType === 'local' ? '로컬 2인' : this.matchType === 'ai' ? 'AI 대국' : `방 ${this.roomSync.code || ''}`;
+        document.getElementById('meta-badge').textContent = `${b.size}×${b.size}×${b.size} · ${this.mode === 'free' ? '자유 착수' : '중력'} · ${typeTxt}`;
+        document.getElementById('p1-name').textContent = this.names[1];
+        document.getElementById('p2-name').textContent = this.names[2];
+        document.getElementById('p1-cap').textContent = b.captures[1];
+        document.getElementById('p2-cap').textContent = b.captures[2];
+        document.getElementById('p1-card').className = `flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${b.currentPlayer === P1 && !b.gameOver ? 'border-sky-400 bg-sky-500/20' : 'border-slate-700 bg-slate-800/60'}`;
+        document.getElementById('p2-card').className = `flex items-center gap-1.5 px-2.5 py-1 rounded-lg border ${b.currentPlayer === P2 && !b.gameOver ? 'border-violet-400 bg-violet-500/20' : 'border-slate-700 bg-slate-800/60'}`;
+
+        for (const p of [1, 2]) {
+          const el = document.getElementById(`p${p}-clock`);
+          if (this.clockLimit > 0) { el.classList.remove('hidden'); el.textContent = formatClock(this.clocks[p]); }
+          else el.classList.add('hidden');
+        }
+
+        const slider = document.getElementById('z-slider');
+        slider.max = String(b.size - 1);
+        slider.value = String(this.sliceLayer);
+        document.getElementById('z-label').textContent = this.sliceLayer < 0 ? '전체' : `Z${this.sliceLayer + 1}`;
+        document.getElementById('slice-wrap').style.display = this.mode === 'free' ? 'flex' : 'none';
+        document.getElementById('mode-free').className = `px-2.5 py-1 font-medium ${this.mode === 'free' ? 'bg-sky-500/25 text-sky-200' : 'bg-slate-800 text-slate-400'}`;
+        document.getElementById('mode-gravity').className = `px-2.5 py-1 font-medium ${this.mode === 'gravity' ? 'bg-violet-500/25 text-violet-200' : 'bg-slate-800 text-slate-400'}`;
+        document.getElementById('sel-size').value = String(b.size);
+
+        if (b.gameOver) {
+          const sc = this.rules.computeScore(b, b.resignedBy ? 'resign' : 'score');
+          const winName = sc.winner === 0 ? '무승부' : `${this.names[sc.winner]} 승리`;
+          document.getElementById('go-title').textContent = winName;
+          document.getElementById('go-detail').textContent = sc.reason === 'resign'
+            ? `${this.names[b.resignedBy]}의 기권/시간패로 대국이 종료되었습니다.`
+            : `${this.names[1]} ${sc.p1}점 vs ${this.names[2]} ${sc.p2}점 (집+돌+포획)`;
+          document.getElementById('gameover-banner').classList.remove('hidden');
+        }
+      }
+
+      bindUI() {
+        const sel = document.getElementById('sel-size');
+        for (const s of BOARD_SIZES) {
+          const opt = document.createElement('option');
+          opt.value = String(s);
+          opt.textContent = `${s}×${s}×${s}`;
+          sel.appendChild(opt);
+        }
+        sel.onchange = () => this.resetGame(Number(sel.value), true);
+
+        document.getElementById('mode-free').onclick = () => {
+          this.mode = 'free';
+          this.sliceLayer = this.board.size >= 11 ? 0 : -1;
+          this.syncAll(true);
+        };
+        document.getElementById('mode-gravity').onclick = () => {
+          this.mode = 'gravity';
+          this.sliceLayer = -1;
+          this.syncAll(true);
+        };
+        document.getElementById('z-slider').oninput = (e) => {
+          this.sliceLayer = Number(e.target.value);
+          this.syncAll(true);
+        };
+        document.getElementById('btn-undo').onclick = () => {
+          if (this.rules.undo(this.board)) {
+            if (this.matchType === 'room') this.roomSync.send('undo', {});
+            this.syncAll(false);
+          }
+        };
+        document.getElementById('btn-pass').onclick = () => {
+          this.rules.applyPass(this.board);
+          if (this.matchType === 'room') this.roomSync.send('pass', {});
+          this.syncAll(false);
+          this.maybeRunAI();
+        };
+        document.getElementById('btn-resign').onclick = () => {
+          const p = this.board.currentPlayer;
+          this.rules.applyResign(this.board, p);
+          if (this.matchType === 'room') this.roomSync.send('resign', { player: p });
+          this.syncAll(false);
+        };
+        document.getElementById('btn-reset').onclick = () => this.resetGame(this.board.size, true);
+        document.getElementById('go-reset').onclick = () => this.resetGame(this.board.size, true);
+        document.getElementById('go-close').onclick = () => document.getElementById('gameover-banner').classList.add('hidden');
+        document.getElementById('btn-toggle-dock').onclick = () => document.getElementById('bottom-dock').classList.toggle('hidden');
+        window.addEventListener('keydown', (e) => {
+          if (e.key.toLowerCase() === 'h' && document.activeElement?.tagName !== 'INPUT') {
+            document.getElementById('bottom-dock').classList.toggle('hidden');
+          }
+        });
+
+        // 대국 참여 모달
+        const mModal = document.getElementById('match-modal');
+        let selectedTab = 'local';
+        const setTab = (t) => {
+          selectedTab = t;
+          document.querySelectorAll('.match-tab').forEach((b) => {
+            const on = b.dataset.tab === t;
+            b.className = `match-tab py-1.5 rounded-lg border font-medium ${on ? 'border-sky-400/60 bg-sky-500/20 text-sky-200' : 'border-slate-700 bg-slate-800 text-slate-300'}`;
+          });
+          document.getElementById('tab-ai-opts').classList.toggle('hidden', t !== 'ai');
+          document.getElementById('tab-room-opts').classList.toggle('hidden', t !== 'room');
+          document.getElementById('match-apply-wrap').classList.toggle('hidden', t === 'room');
+        };
+        document.querySelectorAll('.match-tab').forEach((b) => b.onclick = () => setTab(b.dataset.tab));
+        document.getElementById('btn-match').onclick = () => mModal.classList.remove('hidden');
+        document.getElementById('match-close').onclick = () => mModal.classList.add('hidden');
+
+        document.getElementById('btn-match-apply').onclick = () => {
+          this.names = {
+            1: document.getElementById('in-p1').value.trim() || '청돌',
+            2: document.getElementById('in-p2').value.trim() || '자돌',
+          };
+          this.clockLimit = Number(document.getElementById('in-clock').value);
+          this.matchType = selectedTab;
+          if (selectedTab === 'ai') {
+            this.mySeat = Number(document.getElementById('in-human-seat').value);
+            this.aiDifficulty = document.getElementById('in-ai-diff').value;
+            this.names[this.mySeat === 1 ? 2 : 1] = 'CubicAI';
+          }
+          mModal.classList.add('hidden');
+          this.resetGame(this.board.size, false);
+        };
+
+        document.getElementById('btn-room-create').onclick = () => {
+          const code = RoomSync.generateCode();
+          this.matchType = 'room';
+          this.mySeat = 1;
+          this.roomSync.join(code);
+          document.getElementById('in-room-code').value = code;
+          document.getElementById('room-status').classList.remove('hidden');
+          document.getElementById('room-status-text').textContent = `방 ${code} (청돌) 활성`;
+          this.broadcastSnapshot();
+          this.updateHUD();
+          this.toast(`방 생성 완료: ${code}`);
+        };
+        document.getElementById('btn-room-join').onclick = () => {
+          const code = document.getElementById('in-room-code').value.trim().toUpperCase();
+          if (!code) return this.toast('방 코드를 입력하세요.');
+          this.matchType = 'room';
+          this.mySeat = Number(document.getElementById('in-room-seat').value);
+          this.roomSync.join(code);
+          document.getElementById('room-status').classList.remove('hidden');
+          document.getElementById('room-status-text').textContent = `방 ${code} 연결됨`;
+          this.updateHUD();
+        };
+        document.getElementById('btn-room-leave').onclick = () => {
+          this.roomSync.leave();
+          this.matchType = 'local';
+          document.getElementById('room-status').classList.add('hidden');
+          this.updateHUD();
+        };
+
+        // 영상 촬영 & 스샷
+        const recPop = document.getElementById('rec-popover');
+        const recActive = document.getElementById('rec-active');
+        let recTick = null;
+        document.getElementById('btn-rec-menu').onclick = () => recPop.classList.toggle('hidden');
+        document.getElementById('btn-shot').onclick = () => { this.recorder.takeScreenshot(); this.toast('PNG 스크린샷 저장됨'); };
+
+        document.getElementById('btn-rec-start').onclick = async () => {
+          recPop.classList.add('hidden');
+          await this.recorder.start({
+            includeOverlay: document.getElementById('opt-overlay').checked,
+            includeMic: document.getElementById('opt-mic').checked,
+          });
+          recActive.classList.remove('hidden');
+          document.getElementById('btn-rec-menu').classList.add('hidden');
+          recTick = setInterval(() => {
+            document.getElementById('rec-timer').textContent = formatClock((Date.now() - this.recorder.startedAt) / 1000);
+          }, 500);
+        };
+        document.getElementById('btn-rec-pause').onclick = (e) => {
+          this.recorder.togglePause();
+          e.target.textContent = this.recorder.state === 'paused' ? '재개' : '일시정지';
+        };
+        document.getElementById('btn-rec-stop').onclick = async () => {
+          clearInterval(recTick);
+          const clip = await this.recorder.stop();
+          recActive.classList.add('hidden');
+          document.getElementById('btn-rec-menu').classList.remove('hidden');
+          document.getElementById('btn-rec-pause').textContent = '일시정지';
+          if (clip) {
+            document.getElementById('clip-video').src = clip.url;
+            document.getElementById('clip-download').href = clip.url;
+            document.getElementById('clip-download').download = `cubicgo-${this.board.size}d.${clip.ext}`;
+            document.getElementById('clip-meta').textContent = `${formatClock(clip.duration)} · ${(clip.size / 1048576).toFixed(2)} MB`;
+            document.getElementById('clip-modal').classList.remove('hidden');
+          }
+        };
+        document.getElementById('clip-close').onclick = () => document.getElementById('clip-modal').classList.add('hidden');
+      }
+    }
+
+    window.cubicGo = new GameController();
+  </script>
+</body>
+</html>
